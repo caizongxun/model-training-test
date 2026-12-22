@@ -11,6 +11,7 @@ from scipy.stats import spearmanr
 
 from hlcfn_engine import (
     HystereticCoupledFlowNetwork,
+    HystereticCoupledFlowNetworkV2,
     build_causal_features,
     make_synthetic_hysteretic_data,
 )
@@ -50,11 +51,46 @@ def eval_metrics(
         "pearson_ic": round(pearson, 5),
         "spearman_ic": round(spearman, 5),
         "dir_acc": round(dir_acc, 5),
+        "pred_mean": round(float(np.mean(p)), 6),
+        "pred_std": round(float(np.std(p)), 6),
+        "pred_abs_q80": round(float(np.quantile(np.abs(p), 0.8)), 6),
+        "pred_abs_q90": round(float(np.quantile(np.abs(p), 0.9)), 6),
         "gross_cum_log_ret": round(float(np.sum(gross)), 5),
         "net_cum_log_ret": round(float(np.sum(net)), 5),
         "avg_turnover_per_period": round(float(np.mean(turnover)), 4),
         "per_period_sharpe": round(sharpe_bar, 4),
     }
+
+
+def threshold_sweep(
+    name: str,
+    preds_oos: np.ndarray,
+    ret_oos: np.ndarray,
+    fee_bps: float,
+    horizon: int,
+) -> Dict[str, Dict[str, float]]:
+    """Confidence-threshold diagnostics: trade only the strongest |pred| quantiles.
+
+    q=0.8 keeps roughly the top 20% strongest predictions, q=0.9 the top 10%,
+    which cuts ineffective turnover and fees on low-SNR market data.
+    """
+    finite_abs = np.abs(preds_oos[np.isfinite(preds_oos)])
+    sweep: Dict[str, Dict[str, float]] = {}
+    if len(finite_abs) < 50:
+        return sweep
+    for q in [0.0, 0.6, 0.8, 0.9]:
+        th = float(np.quantile(finite_abs, q)) if q > 0 else 0.0
+        mq = eval_metrics(
+            preds_oos, ret_oos, fee_bps_one_way=fee_bps, horizon=horizon, thresh=th
+        )
+        sweep[f"q{q:.1f}"] = {"thresh": round(th, 6), **mq}
+        if "dir_acc" in mq:
+            print(
+                f"  [{name} q={q:.1f} thresh={th:.5f}] dir={mq['dir_acc']} "
+                f"gross={mq['gross_cum_log_ret']} net={mq['net_cum_log_ret']} "
+                f"turn={mq['avg_turnover_per_period']} sh={mq['per_period_sharpe']}"
+            )
+    return sweep
 
 
 def run_online_ridge(X: np.ndarray, y_scaled: np.ndarray, horizon: int, lam: float = 20.0) -> np.ndarray:
@@ -124,24 +160,42 @@ def run_hlcfn(
     lr: float,
     decay: float,
     eta: float,
+    engine: str = "v2",
+    ema_beta: float = 0.96,
 ) -> tuple:
     n, d = X.shape
-    model = HystereticCoupledFlowNetwork(
-        n_raw_features=d,
-        n_hidden=n_hidden,
-        use_hysterons=use_hysterons,
-        eta=eta,
-        lr=lr,
-        decay=decay,
-        seed=42,
-    )
+    if engine == "v2":
+        model = HystereticCoupledFlowNetworkV2(
+            n_raw_features=d,
+            n_hidden=n_hidden,
+            use_hysterons=use_hysterons,
+            eta=eta,
+            lr=lr,
+            decay=decay,
+            ema_beta=ema_beta,
+            seed=42,
+        )
+    else:
+        model = HystereticCoupledFlowNetwork(
+            n_raw_features=d,
+            n_hidden=n_hidden,
+            use_hysterons=use_hysterons,
+            eta=eta,
+            lr=lr,
+            decay=decay,
+            seed=42,
+        )
     preds = np.full(n, np.nan, dtype=np.float64)
     pending = deque()
 
     for t in range(n):
         if len(pending) >= horizon:
             z_past, y_past = pending.popleft()
-            model.update_local(z_past, y_past)
+            # Non-overlapping updates only: with horizon=h, each realized
+            # h-bar move trains the network once instead of h times, so the
+            # same fluctuation is not amplified repeatedly.
+            if t % horizon == 0:
+                model.update_local(z_past, y_past)
         y_hat, z_cur = model.predict_and_cache(X[t])
         preds[t] = y_hat
         pending.append((z_cur, y_scaled[t]))
@@ -159,11 +213,32 @@ def main() -> None:
     parser.add_argument("--max-bars", type=int, default=30000, help="Use most recent N bars for speed.")
     parser.add_argument("--fee-bps", type=float, default=5.0, help="One-way fee + slippage in bps.")
     parser.add_argument("--n-hidden", type=int, default=16)
-    parser.add_argument("--lr", type=float, default=0.06)
-    parser.add_argument("--decay", type=float, default=0.002)
+    parser.add_argument(
+        "--engine", choices=["v1", "v2"], default="v2",
+        help="HLCFN engine version. v2 = EMA force accumulation, no direct "
+             "rail-to-output edges, decay toward neutral g_init (default). "
+             "v1 keeps the original engine for A/B comparison.",
+    )
+    parser.add_argument(
+        "--lr", type=float, default=None,
+        help="Learning rate. Default: 0.004 for v2, 0.06 for v1.",
+    )
+    parser.add_argument(
+        "--decay", type=float, default=None,
+        help="Metabolic decay. Default: 0.0005 for v2, 0.002 for v1.",
+    )
     parser.add_argument("--eta", type=float, default=0.08)
+    parser.add_argument(
+        "--ema-beta", type=float, default=0.96,
+        help="v2 force EMA smoothing factor (pseudo mini-batch window).",
+    )
     parser.add_argument("--with-xgb", action="store_true")
     args = parser.parse_args()
+
+    if args.lr is None:
+        args.lr = 0.004 if args.engine == "v2" else 0.06
+    if args.decay is None:
+        args.decay = 0.0005 if args.engine == "v2" else 0.002
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -188,16 +263,22 @@ def main() -> None:
         fee_bps = args.fee_bps
         tag = Path(args.data_path).stem
 
-    print(f"[INFO] Running mode={args.mode} tag={tag} rows={len(X)} dim={X.shape[1]} horizon={horizon}")
+    print(
+        f"[INFO] Running mode={args.mode} tag={tag} rows={len(X)} dim={X.shape[1]} "
+        f"horizon={horizon} engine={args.engine} lr={args.lr} decay={args.decay} "
+        f"eta={args.eta} ema_beta={args.ema_beta} update=non_overlapping"
+    )
 
     p_ridge = run_online_ridge(X, y_scaled, horizon=horizon)
     p_hlcfn_raw, g_raw = run_hlcfn(
         X, y_scaled, horizon=horizon, use_hysterons=False,
         n_hidden=args.n_hidden, lr=args.lr, decay=args.decay, eta=args.eta,
+        engine=args.engine, ema_beta=args.ema_beta,
     )
     p_hlcfn, g_hyst = run_hlcfn(
         X, y_scaled, horizon=horizon, use_hysterons=True,
         n_hidden=args.n_hidden, lr=args.lr, decay=args.decay, eta=args.eta,
+        engine=args.engine, ema_beta=args.ema_beta,
     )
 
     pred_dict = {
@@ -211,7 +292,20 @@ def main() -> None:
         if p_xgb is not None:
             pred_dict["xgb_control"] = p_xgb
 
-    summary = {"mode": args.mode, "tag": tag, "horizon": horizon, "fee_bps_one_way": fee_bps, "models": {}}
+    summary = {
+        "mode": args.mode,
+        "tag": tag,
+        "horizon": horizon,
+        "fee_bps_one_way": fee_bps,
+        "engine": args.engine,
+        "lr": args.lr,
+        "decay": args.decay,
+        "eta": args.eta,
+        "ema_beta": args.ema_beta,
+        "update_rule": "non_overlapping_t_mod_horizon",
+        "models": {},
+        "threshold_sweep": {},
+    }
     oos = slice(args.warmup, None)
 
     print("\n=== Out-of-Sample Results ===")
@@ -219,6 +313,9 @@ def main() -> None:
         m = eval_metrics(preds[oos], ret_next[oos], fee_bps_one_way=fee_bps, horizon=horizon)
         summary["models"][name] = m
         print(f"{name:18s} | {m}")
+        summary["threshold_sweep"][name] = threshold_sweep(
+            name, preds[oos], ret_next[oos], fee_bps=fee_bps, horizon=horizon
+        )
 
     (out_dir / f"{tag}_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"

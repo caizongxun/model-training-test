@@ -197,6 +197,73 @@ class HystereticCoupledFlowNetwork:
         self.G = np.clip(self.G + delta_g, self.g_min, self.g_max)
 
 
+class HystereticCoupledFlowNetworkV2(HystereticCoupledFlowNetwork):
+    """
+    Upgraded non-backprop engine for ultra-low-SNR market data:
+    - Removes direct rail-to-output fast bias edges
+    - Decays conductances toward neutral g_init instead of g_min
+    - Accumulates local contrastive forces via EMA/momentum (pseudo mini-batch)
+      so single noisy bar realizations do not flip conductance phase
+    """
+
+    def __init__(
+        self,
+        n_raw_features: int,
+        n_hidden: int = 16,
+        use_hysterons: bool = True,
+        eta: float = 0.08,
+        lr: float = 0.004,
+        decay: float = 0.0005,
+        g_init: float = 1.0,
+        g_min: float = 0.05,
+        g_max: float = 5.0,
+        ema_beta: float = 0.96,
+        seed: int = 42,
+    ) -> None:
+        super().__init__(
+            n_raw_features=n_raw_features,
+            n_hidden=n_hidden,
+            use_hysterons=use_hysterons,
+            eta=eta,
+            lr=lr,
+            decay=decay,
+            g_init=g_init,
+            g_min=g_min,
+            g_max=g_max,
+            seed=seed,
+        )
+        # Neutralize direct rail->output edges to stop fast return-chasing bias
+        direct_rail_out = (
+            ((self.edges[:, 0] == self.pos_rail) & (self.edges[:, 1] == self.out_node))
+            | ((self.edges[:, 0] == self.neg_rail) & (self.edges[:, 1] == self.out_node))
+        )
+        keep_mask = ~direct_rail_out
+        self.edges = self.edges[keep_mask]
+        self.B = self.B[keep_mask]
+        self.G = self.G[keep_mask]
+        self.n_edges = int(len(self.edges))
+
+        self.ema_beta = ema_beta
+        self.force_ema = np.zeros(self.n_edges, dtype=np.float64)
+
+    def update_local(self, z_vec_past: np.ndarray, y_true_scaled: float) -> None:
+        L = self._laplacian()
+        v_f = self._solve_free(L, z_vec_past)
+        v_c = self._solve_clamped(L, v_f, y_true_scaled)
+
+        dv_f = self.B @ v_f
+        dv_c = self.B @ v_c
+        raw_force = (dv_f ** 2 - dv_c ** 2) / (2.0 * self.eta)
+
+        # Clip extreme outlier shocks and smooth across many bars
+        raw_force = np.clip(raw_force, -0.5, 0.5)
+        self.force_ema = self.ema_beta * self.force_ema + (1.0 - self.ema_beta) * raw_force
+
+        # Apply small stabilized update + neutral-centered metabolic regularization
+        delta_g = self.lr * self.force_ema - self.decay * (self.G - self.g_init)
+        self.G = np.clip(self.G + delta_g, self.g_min, self.g_max)
+
+
 def build_causal_features(df: pd.DataFrame, horizon: int = 4, vol_win: int = 96) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Constructs strictly causal features observable at bar close t.
