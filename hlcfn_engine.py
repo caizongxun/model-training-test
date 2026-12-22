@@ -18,8 +18,8 @@ class PreisachLeakyBank:
         alphas = np.linspace(-0.85, 0.35, n_thresholds)
         betas = np.linspace(-0.35, 0.85, n_thresholds)
         pairs = [(a, b) for a in alphas for b in betas if a < b]
-        self.alpha = np.array([p[0] for p in pairs], dtype=np.float64)[None, :]  # (1, M)
-        self.beta = np.array([p[1] for p in pairs], dtype=np.float64)[None, :]   # (1, M)
+        self.alpha = np.array([p[0] for p in pairs], dtype=np.float64)[None, :]
+        self.beta = np.array([p[1] for p in pairs], dtype=np.float64)[None, :]
         self.n_hyst = len(pairs)
 
         self.fast_leak = fast_leak
@@ -32,9 +32,8 @@ class PreisachLeakyBank:
         self.state_slow.fill(0.0)
 
     def step(self, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        xv = np.clip(x, -1.0, 1.0)[:, None]  # (D, 1)
+        xv = np.clip(x, -1.0, 1.0)[:, None]
 
-        # Leaky decay before threshold flip
         self.state_fast *= 1.0 - self.fast_leak
         self.state_slow *= 1.0 - self.slow_leak
 
@@ -77,11 +76,6 @@ class HystereticCoupledFlowNetwork:
         self.hyst = PreisachLeakyBank(n_raw_features) if use_hysterons else None
 
         self.z_dim = n_raw_features * 3 if use_hysterons else n_raw_features
-        # Node layout:
-        # 0: +1 rail, 1: -1 rail
-        # 2 .. 2+2*z_dim-1: differential input nodes (+z, -z)
-        # next n_hidden: hidden nodes
-        # last 1: output node
         self.n_diff_in = 2 * self.z_dim
         self.pos_rail = 0
         self.neg_rail = 1
@@ -107,11 +101,9 @@ class HystereticCoupledFlowNetwork:
 
         rng = np.random.default_rng(seed)
         edges = []
-        # Connect rails and differential inputs to every hidden node
         for src in range(0, self.in_end):
             for h in range(self.hid_start, self.hid_end):
                 edges.append((src, h))
-        # Sparse hidden-to-hidden ring + cross chords for flow redistribution
         for i in range(n_hidden):
             u = self.hid_start + i
             v_next = self.hid_start + ((i + 1) % n_hidden)
@@ -119,7 +111,6 @@ class HystereticCoupledFlowNetwork:
             edges.append((u, v_next))
             if u < v_chord:
                 edges.append((u, v_chord))
-        # Connect rails and hidden nodes to output node
         edges.append((self.pos_rail, self.out_node))
         edges.append((self.neg_rail, self.out_node))
         for h in range(self.hid_start, self.hid_end):
@@ -129,7 +120,6 @@ class HystereticCoupledFlowNetwork:
         self.edges = np.array(edges, dtype=np.int64)
         self.n_edges = len(edges)
 
-        # Build incidence matrix B (E, N)
         self.B = np.zeros((self.n_edges, self.n_nodes), dtype=np.float64)
         idx = np.arange(self.n_edges)
         self.B[idx, self.edges[:, 0]] = 1.0
@@ -175,23 +165,19 @@ class HystereticCoupledFlowNetwork:
         return v_c
 
     def predict_and_cache(self, x_raw: np.ndarray) -> Tuple[float, np.ndarray]:
-        """Advances hysteron memory strictly at bar t and outputs prediction."""
         z_vec = self._expand_features(x_raw)
         L = self._laplacian()
         v_f = self._solve_free(L, z_vec)
         return float(v_f[self.out_node]), z_vec
 
     def update_local(self, z_vec_past: np.ndarray, y_true_scaled: float) -> None:
-        """Performs local contrastive conductance update using realized past sample."""
         L = self._laplacian()
         v_f = self._solve_free(L, z_vec_past)
         v_c = self._solve_clamped(L, v_f, y_true_scaled)
 
         dv_f = self.B @ v_f
         dv_c = self.B @ v_c
-        # Exact descent step on contrastive power surrogate (P_C - P_F) / eta
         delta_g = (self.lr / (2.0 * self.eta)) * (dv_f ** 2 - dv_c ** 2)
-        # Physarum-style metabolic decay preventing stale edge saturation
         delta_g -= self.decay * (self.G - self.g_min)
 
         self.G = np.clip(self.G + delta_g, self.g_min, self.g_max)
@@ -201,9 +187,9 @@ class HystereticCoupledFlowNetworkV2(HystereticCoupledFlowNetwork):
     """
     Upgraded non-backprop engine for ultra-low-SNR market data:
     - Removes direct rail-to-output fast bias edges
-    - Decays conductances toward neutral g_init instead of g_min
+    - Balances input-edge neutral conductances (g_ref) when hysterons are enabled
+      so 3x input fan-in does not dilute output voltage amplitude
     - Accumulates local contrastive forces via EMA/momentum (pseudo mini-batch)
-      so single noisy bar realizations do not flip conductance phase
     """
 
     def __init__(
@@ -218,6 +204,7 @@ class HystereticCoupledFlowNetworkV2(HystereticCoupledFlowNetwork):
         g_min: float = 0.05,
         g_max: float = 5.0,
         ema_beta: float = 0.96,
+        hyst_edge_scale: float = 0.35,
         seed: int = 42,
     ) -> None:
         super().__init__(
@@ -232,7 +219,6 @@ class HystereticCoupledFlowNetworkV2(HystereticCoupledFlowNetwork):
             g_max=g_max,
             seed=seed,
         )
-        # Neutralize direct rail->output edges to stop fast return-chasing bias
         direct_rail_out = (
             ((self.edges[:, 0] == self.pos_rail) & (self.edges[:, 1] == self.out_node))
             | ((self.edges[:, 0] == self.neg_rail) & (self.edges[:, 1] == self.out_node))
@@ -242,6 +228,21 @@ class HystereticCoupledFlowNetworkV2(HystereticCoupledFlowNetwork):
         self.B = self.B[keep_mask]
         self.G = self.G[keep_mask]
         self.n_edges = int(len(self.edges))
+
+        # Per-edge neutral target g_ref prevents hysteron fan-in voltage dilution
+        self.g_ref = np.full(self.n_edges, self.g_init, dtype=np.float64)
+        if self.use_hysterons:
+            hyst_nodes = set()
+            for k in range(self.n_raw, self.z_dim):
+                hyst_nodes.add(self.in_start + k)
+                hyst_nodes.add(self.in_start + self.z_dim + k)
+            is_hyst_edge = np.array([e[0] in hyst_nodes for e in self.edges], dtype=bool)
+            self.g_ref[is_hyst_edge] = max(self.g_min, self.g_init * hyst_edge_scale)
+            self.G[is_hyst_edge] = np.clip(
+                self.G[is_hyst_edge] * hyst_edge_scale,
+                self.g_min,
+                self.g_max,
+            )
 
         self.ema_beta = ema_beta
         self.force_ema = np.zeros(self.n_edges, dtype=np.float64)
@@ -255,19 +256,24 @@ class HystereticCoupledFlowNetworkV2(HystereticCoupledFlowNetwork):
         dv_c = self.B @ v_c
         raw_force = (dv_f ** 2 - dv_c ** 2) / (2.0 * self.eta)
 
-        # Clip extreme outlier shocks and smooth across many bars
         raw_force = np.clip(raw_force, -0.5, 0.5)
         self.force_ema = self.ema_beta * self.force_ema + (1.0 - self.ema_beta) * raw_force
 
-        # Apply small stabilized update + neutral-centered metabolic regularization
-        delta_g = self.lr * self.force_ema - self.decay * (self.G - self.g_init)
+        delta_g = self.lr * self.force_ema - self.decay * (self.G - self.g_ref)
         self.G = np.clip(self.G + delta_g, self.g_min, self.g_max)
 
 
-def build_causal_features(df: pd.DataFrame, horizon: int = 4, vol_win: int = 96) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def build_causal_features(
+    df: pd.DataFrame,
+    horizon: int = 4,
+    vol_win: int = 96,
+    target_mode: str = "ret",
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Constructs strictly causal features observable at bar close t.
-    Returns (X, y_scaled, ret_next, timestamps).
+    target_mode='ret': future h-bar log return.
+    target_mode='vol': future h-bar realized volatility expansion relative to past vol_win.
+    Returns (X, y_scaled, target_raw, timestamps).
     """
     close = df["close"].astype("float64")
     open_p = df["open"].astype("float64")
@@ -287,59 +293,52 @@ def build_causal_features(df: pd.DataFrame, horizon: int = 4, vol_win: int = 96)
     q_vol = df["quote_volume"].astype("float64") if "quote_volume" in df.columns else (vol * close)
     log_qv = np.log1p(q_vol.clip(lower=0.0))
 
-    # Past-only rolling moments
     ret_std = log_ret.rolling(vol_win, min_periods=20).std().clip(lower=1e-8)
     qv_mean = log_qv.rolling(vol_win, min_periods=20).mean()
     qv_std = log_qv.rolling(vol_win, min_periods=20).std().clip(lower=1e-8)
 
-    f_ret1 = np.tanh(log_ret / (2.0 * ret_std))
-    f_ret4 = np.tanh(log_ret.rolling(4).sum() / (4.0 * ret_std))
-    f_ret16 = np.tanh(log_ret.rolling(16).sum() / (8.0 * ret_std))
-    f_body = body_ratio.clip(-1.0, 1.0)
-    f_imb = taker_imb.clip(-1.0, 1.0)
-    f_imb_ma = taker_imb.rolling(8).mean().clip(-1.0, 1.0)
-    f_vol_z = np.tanh((log_qv - qv_mean) / (2.0 * qv_std))
-    f_rng_z = np.tanh(
-        (bar_range / close - (bar_range / close).rolling(vol_win, min_periods=20).mean())
-        / (2.0 * (bar_range / close).rolling(vol_win, min_periods=20).std().clip(lower=1e-8))
-    )
+    rng_rel = bar_range / close
+    rng_mean = rng_rel.rolling(vol_win, min_periods=20).mean()
+    rng_std = rng_rel.rolling(vol_win, min_periods=20).std().clip(lower=1e-8)
 
     feat_df = pd.DataFrame(
         {
-            "ret1": f_ret1,
-            "ret4": f_ret4,
-            "ret16": f_ret16,
-            "body": f_body,
-            "imb": f_imb,
-            "imb_ma": f_imb_ma,
-            "vol_z": f_vol_z,
-            "rng_z": f_rng_z,
+            "ret1": np.tanh(log_ret / (2.0 * ret_std)),
+            "ret4": np.tanh(log_ret.rolling(4).sum() / (4.0 * ret_std)),
+            "ret16": np.tanh(log_ret.rolling(16).sum() / (8.0 * ret_std)),
+            "body": body_ratio.clip(-1.0, 1.0),
+            "imb": taker_imb.clip(-1.0, 1.0),
+            "imb_ma": taker_imb.rolling(8).mean().clip(-1.0, 1.0),
+            "vol_z": np.tanh((log_qv - qv_mean) / (2.0 * qv_std)),
+            "rng_z": np.tanh((rng_rel - rng_mean) / (2.0 * rng_std)),
         }
     )
 
-    # Forward return target over horizon bars (only revealed h bars later)
-    ret_next = np.log(close.shift(-horizon) / close)
-    scale_denom = (ret_std * np.sqrt(horizon)).clip(lower=1e-8)
-    y_scaled = np.tanh(ret_next / (1.5 * scale_denom))
+    if target_mode == "vol":
+        fwd_sq = log_ret.shift(-1) ** 2
+        for k in range(2, horizon + 1):
+            fwd_sq = fwd_sq + (log_ret.shift(-k) ** 2)
+        fwd_vol = np.sqrt(fwd_sq / float(horizon))
+        target_raw = np.log((fwd_vol + 1e-8) / (ret_std + 1e-8))
+        y_scaled = np.tanh(target_raw / 1.0)
+    else:
+        target_raw = np.log(close.shift(-horizon) / close)
+        scale_denom = (ret_std * np.sqrt(horizon)).clip(lower=1e-8)
+        y_scaled = np.tanh(target_raw / (1.5 * scale_denom))
 
-    valid = feat_df.notna().all(axis=1) & ret_next.notna() & y_scaled.notna()
+    valid = feat_df.notna().all(axis=1) & target_raw.notna() & y_scaled.notna()
     X = feat_df.loc[valid].to_numpy(dtype=np.float64)
     y_s = y_scaled.loc[valid].to_numpy(dtype=np.float64)
-    r_n = ret_next.loc[valid].to_numpy(dtype=np.float64)
+    r_n = target_raw.loc[valid].to_numpy(dtype=np.float64)
     ts = df.loc[valid, "open_time"].to_numpy()
     return X, y_s, r_n, ts
 
 
 def make_synthetic_hysteretic_data(n_bars: int = 8000, noise_std: float = 0.20, seed: int = 7) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Controlled sanity-check sandbox with known path-dependent hysteretic reversal dynamics.
-    If an engine cannot recover signal here, it should not be trusted on noisy markets.
-    """
     rng = np.random.default_rng(seed)
     X = rng.normal(0.0, 0.65, size=(n_bars, 6))
     X = np.clip(X, -1.0, 1.0)
 
-    # Hidden hysteretic driver driven by feature 0 and lagged feature 1
     zg = np.zeros(n_bars, dtype=np.float64)
     state = 1.0
     for t in range(1, n_bars):
@@ -353,3 +352,4 @@ def make_synthetic_hysteretic_data(n_bars: int = 8000, noise_std: float = 0.20, 
     ret_next = 0.005 * raw_next
     y_scaled = np.tanh(raw_next * 1.5)
     return X, y_scaled, ret_next
+

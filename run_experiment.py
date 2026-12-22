@@ -17,6 +17,13 @@ from hlcfn_engine import (
 )
 
 
+def save_table(df: pd.DataFrame, path_no_ext: Path) -> None:
+    try:
+        df.to_parquet(path_no_ext.with_suffix(".parquet"), index=False)
+    except ImportError:
+        df.to_csv(path_no_ext.with_suffix(".csv"), index=False)
+
+
 def eval_metrics(
     preds: np.ndarray,
     ret_next: np.ndarray,
@@ -43,14 +50,30 @@ def eval_metrics(
     gross = pos * r_h
     net = gross - (fee_bps_one_way * 1e-4) * turnover
 
+    active_mask = pos != 0.0
+    n_active = int(np.sum(active_mask))
+    active_ratio = float(n_active / len(idx)) if len(idx) > 0 else 0.0
+    active_dir_acc = (
+        float(np.mean(pos[active_mask] == np.sign(r_h[active_mask])))
+        if n_active > 0
+        else 0.0
+    )
+    avg_gross_bps = float(np.mean(gross[active_mask]) * 1e4) if n_active > 0 else 0.0
+    avg_net_bps = float(np.sum(net) / max(n_active, 1) * 1e4) if n_active > 0 else 0.0
+
     std_net = float(np.std(net))
     sharpe_bar = (float(np.mean(net)) / std_net) if std_net > 1e-12 else 0.0
     return {
         "n_bars": int(len(p)),
         "n_trades_periods": int(len(idx)),
+        "n_active": n_active,
+        "active_ratio": round(active_ratio, 4),
         "pearson_ic": round(pearson, 5),
         "spearman_ic": round(spearman, 5),
         "dir_acc": round(dir_acc, 5),
+        "active_dir_acc": round(active_dir_acc, 5),
+        "avg_gross_bps_per_active": round(avg_gross_bps, 3),
+        "avg_net_bps_per_active": round(avg_net_bps, 3),
         "pred_mean": round(float(np.mean(p)), 6),
         "pred_std": round(float(np.std(p)), 6),
         "pred_abs_q80": round(float(np.quantile(np.abs(p), 0.8)), 6),
@@ -69,11 +92,6 @@ def threshold_sweep(
     fee_bps: float,
     horizon: int,
 ) -> Dict[str, Dict[str, float]]:
-    """Confidence-threshold diagnostics: trade only the strongest |pred| quantiles.
-
-    q=0.8 keeps roughly the top 20% strongest predictions, q=0.9 the top 10%,
-    which cuts ineffective turnover and fees on low-SNR market data.
-    """
     finite_abs = np.abs(preds_oos[np.isfinite(preds_oos)])
     sweep: Dict[str, Dict[str, float]] = {}
     if len(finite_abs) < 50:
@@ -84,17 +102,17 @@ def threshold_sweep(
             preds_oos, ret_oos, fee_bps_one_way=fee_bps, horizon=horizon, thresh=th
         )
         sweep[f"q{q:.1f}"] = {"thresh": round(th, 6), **mq}
-        if "dir_acc" in mq:
+        if "active_dir_acc" in mq:
             print(
-                f"  [{name} q={q:.1f} thresh={th:.5f}] dir={mq['dir_acc']} "
-                f"gross={mq['gross_cum_log_ret']} net={mq['net_cum_log_ret']} "
-                f"turn={mq['avg_turnover_per_period']} sh={mq['per_period_sharpe']}"
+                f"  [{name} q={q:.1f} thresh={th:.5f}] act={mq['n_active']}({mq['active_ratio']:.2f}) "
+                f"act_dir={mq['active_dir_acc']} gross_bps={mq['avg_gross_bps_per_active']} "
+                f"net_bps={mq['avg_net_bps_per_active']} gross={mq['gross_cum_log_ret']} "
+                f"net={mq['net_cum_log_ret']} turn={mq['avg_turnover_per_period']} sh={mq['per_period_sharpe']}"
             )
     return sweep
 
 
 def run_online_ridge(X: np.ndarray, y_scaled: np.ndarray, horizon: int, lam: float = 20.0) -> np.ndarray:
-    """Strictly causal expanding-window Ridge regression (closed-form baseline)."""
     n, d = X.shape
     preds = np.full(n, np.nan, dtype=np.float64)
     Xb = np.hstack([np.ones((n, 1)), X])
@@ -106,8 +124,9 @@ def run_online_ridge(X: np.ndarray, y_scaled: np.ndarray, horizon: int, lam: flo
     for t in range(n):
         if len(pending) >= horizon:
             pt, px, py = pending.popleft()
-            A += np.outer(px, px)
-            b += px * py
+            if t % horizon == 0:
+                A += np.outer(px, px)
+                b += px * py
         w = np.linalg.solve(A, b)
         preds[t] = float(w @ Xb[t])
         pending.append((t, Xb[t], y_scaled[t]))
@@ -121,7 +140,6 @@ def run_walkforward_xgb(
     warmup: int,
     retrain_every: int = 500,
 ) -> Optional[np.ndarray]:
-    """Optional traditional baseline (XGBoost) strictly separated as control benchmark."""
     try:
         import xgboost as xgb
     except ImportError:
@@ -162,6 +180,7 @@ def run_hlcfn(
     eta: float,
     engine: str = "v2",
     ema_beta: float = 0.96,
+    hyst_edge_scale: float = 0.35,
 ) -> tuple:
     n, d = X.shape
     if engine == "v2":
@@ -173,6 +192,7 @@ def run_hlcfn(
             lr=lr,
             decay=decay,
             ema_beta=ema_beta,
+            hyst_edge_scale=hyst_edge_scale,
             seed=42,
         )
     else:
@@ -191,9 +211,6 @@ def run_hlcfn(
     for t in range(n):
         if len(pending) >= horizon:
             z_past, y_past = pending.popleft()
-            # Non-overlapping updates only: with horizon=h, each realized
-            # h-bar move trains the network once instead of h times, so the
-            # same fluctuation is not amplified repeatedly.
             if t % horizon == 0:
                 model.update_local(z_past, y_past)
         y_hat, z_cur = model.predict_and_cache(X[t])
@@ -206,6 +223,7 @@ def run_hlcfn(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Walk-forward benchmark for HLCFN vs baselines.")
     parser.add_argument("--mode", choices=["synthetic", "market"], default="synthetic")
+    parser.add_argument("--target", choices=["ret", "vol"], default="ret")
     parser.add_argument("--data-path", type=str, default="", help="Parquet path for market mode.")
     parser.add_argument("--out-dir", type=str, required=True, help="Output folder (e.g. Drive path).")
     parser.add_argument("--horizon", type=int, default=4, help="Prediction horizon in bars.")
@@ -213,25 +231,12 @@ def main() -> None:
     parser.add_argument("--max-bars", type=int, default=30000, help="Use most recent N bars for speed.")
     parser.add_argument("--fee-bps", type=float, default=5.0, help="One-way fee + slippage in bps.")
     parser.add_argument("--n-hidden", type=int, default=16)
-    parser.add_argument(
-        "--engine", choices=["v1", "v2"], default="v2",
-        help="HLCFN engine version. v2 = EMA force accumulation, no direct "
-             "rail-to-output edges, decay toward neutral g_init (default). "
-             "v1 keeps the original engine for A/B comparison.",
-    )
-    parser.add_argument(
-        "--lr", type=float, default=None,
-        help="Learning rate. Default: 0.004 for v2, 0.06 for v1.",
-    )
-    parser.add_argument(
-        "--decay", type=float, default=None,
-        help="Metabolic decay. Default: 0.0005 for v2, 0.002 for v1.",
-    )
+    parser.add_argument("--engine", choices=["v1", "v2"], default="v2")
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--decay", type=float, default=None)
     parser.add_argument("--eta", type=float, default=0.08)
-    parser.add_argument(
-        "--ema-beta", type=float, default=0.96,
-        help="v2 force EMA smoothing factor (pseudo mini-batch window).",
-    )
+    parser.add_argument("--ema-beta", type=float, default=0.96)
+    parser.add_argument("--hyst-edge-scale", type=float, default=0.35)
     parser.add_argument("--with-xgb", action="store_true")
     args = parser.parse_args()
 
@@ -253,32 +258,32 @@ def main() -> None:
         if not args.data_path:
             raise ValueError("--data-path is required when --mode market")
         df = pd.read_parquet(args.data_path)
-        X, y_scaled, ret_next, ts = build_causal_features(df, horizon=args.horizon)
+        X, y_scaled, ret_next, ts = build_causal_features(df, horizon=args.horizon, target_mode=args.target)
         if args.max_bars > 0 and len(X) > args.max_bars:
             X = X[-args.max_bars :]
             y_scaled = y_scaled[-args.max_bars :]
             ret_next = ret_next[-args.max_bars :]
             ts = ts[-args.max_bars :]
         horizon = args.horizon
-        fee_bps = args.fee_bps
-        tag = Path(args.data_path).stem
+        fee_bps = 0.0 if args.target == "vol" else args.fee_bps
+        tag = f"{Path(args.data_path).stem}_{args.target}_h{horizon}"
 
     print(
-        f"[INFO] Running mode={args.mode} tag={tag} rows={len(X)} dim={X.shape[1]} "
+        f"[INFO] Running mode={args.mode} target={args.target} tag={tag} rows={len(X)} dim={X.shape[1]} "
         f"horizon={horizon} engine={args.engine} lr={args.lr} decay={args.decay} "
-        f"eta={args.eta} ema_beta={args.ema_beta} update=non_overlapping"
+        f"eta={args.eta} ema_beta={args.ema_beta} hyst_scale={args.hyst_edge_scale}"
     )
 
     p_ridge = run_online_ridge(X, y_scaled, horizon=horizon)
     p_hlcfn_raw, g_raw = run_hlcfn(
         X, y_scaled, horizon=horizon, use_hysterons=False,
         n_hidden=args.n_hidden, lr=args.lr, decay=args.decay, eta=args.eta,
-        engine=args.engine, ema_beta=args.ema_beta,
+        engine=args.engine, ema_beta=args.ema_beta, hyst_edge_scale=args.hyst_edge_scale,
     )
     p_hlcfn, g_hyst = run_hlcfn(
         X, y_scaled, horizon=horizon, use_hysterons=True,
         n_hidden=args.n_hidden, lr=args.lr, decay=args.decay, eta=args.eta,
-        engine=args.engine, ema_beta=args.ema_beta,
+        engine=args.engine, ema_beta=args.ema_beta, hyst_edge_scale=args.hyst_edge_scale,
     )
 
     pred_dict = {
@@ -294,6 +299,7 @@ def main() -> None:
 
     summary = {
         "mode": args.mode,
+        "target": args.target,
         "tag": tag,
         "horizon": horizon,
         "fee_bps_one_way": fee_bps,
@@ -302,7 +308,7 @@ def main() -> None:
         "decay": args.decay,
         "eta": args.eta,
         "ema_beta": args.ema_beta,
-        "update_rule": "non_overlapping_t_mod_horizon",
+        "hyst_edge_scale": args.hyst_edge_scale,
         "models": {},
         "threshold_sweep": {},
     }
@@ -326,9 +332,8 @@ def main() -> None:
     save_df = pd.DataFrame({"timestamp": ts[oos], "ret_next": ret_next[oos], "y_scaled": y_scaled[oos]})
     for name, preds in pred_dict.items():
         save_df[f"pred_{name}"] = preds[oos]
-    save_df.to_parquet(out_dir / f"{tag}_predictions.parquet", index=False)
+    save_table(save_df, out_dir / f"{tag}_predictions")
 
-    # Diagnostic equity curve plot (non-overlapping horizon steps)
     plt.style.use("dark_background")
     fig, axes = plt.subplots(2, 1, figsize=(12, 8))
     step_idx = np.arange(0, len(ret_next[oos]), horizon)
@@ -359,3 +364,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
